@@ -52,8 +52,14 @@ namespace EMS.Services.Mcp
                 var conn = sshPair.Value ?? group.First().Value;
                 var error = string.IsNullOrEmpty(conn.ErrorMessage) ? "" : $" | 错误: {conn.ErrorMessage}";
                 var assist = conn.ConnectionType == Enums.ConnectionType.SSH ? "可协助" : "仅查看(非SSH)";
-                // 文件能力 = SSH 连接且 SFTP 通道在线（上传/下载/改权限均走该通道）
-                var files = (conn as ISshConnection)?.Sftp is { IsConnected: true } ? "可传输" : "不可用";
+                // 文件能力 = SSH 连接且 SFTP 通道在线（上传/下载/改权限均走该通道）。
+                // SFTP 是独立 TCP 连接且无持续报文，会被云侧 NAT 静默回收（SSH.NET 不报事件），
+                // 故发现掉线时后台发起重连：本次仍如实报"不可用"，随后调用即恢复，
+                // 不在此同步等待以免服务端不可用时拖慢列表（Connect 最长可等满 30s 超时）
+                var sshConn = conn as ISshConnection;
+                bool sftpUp = sshConn?.Sftp is { IsConnected: true };
+                if (sshConn != null && !sftpUp) _ = sshConn.EnsureSftpConnectedAsync();
+                var files = sftpUp ? "可传输" : "不可用";
                 lines.Add($"- {conn.Name} | ID: {group.Key} | {assist} | 文件: {files}{error}");
             }
             return string.Join("\n", lines);
@@ -63,7 +69,8 @@ namespace EMS.Services.Mcp
         [Description("在已连接的 SSH 服务器上执行【短时】命令并同步返回输出（退出码/stdout/stderr），" +
                     "默认 30 秒超时。适合 ls/ps/cd 组合查询等快速命令；" +
                     "长时间运行的命令（编译、tail -f、监控脚本等）请改用 start_long_command + read_command_output。" +
-                            "命令走交互式 Shell（用户终端可见回显），前台被占用时会排队等待。仅支持已连接的 SSH 服务器。")]
+                    "命令走交互式 Shell（用户终端可见回显），前台被占用时会排队等待。" +
+                    "裸 exit/quit/logout 会被拦截（会结束交互 Shell 并使连接降级）。仅支持已连接的 SSH 服务器。")]
         public async Task<string> RunCommandAsync(
             [Description("服务器 ID（list_connected_servers 返回的 ID）")] string serverId,
             [Description("要执行的 Shell 命令")] string command,
@@ -75,6 +82,10 @@ namespace EMS.Services.Mcp
 
             if (string.IsNullOrWhiteSpace(command))
                 return "错误: 命令不能为空";
+
+            // 裸 exit/quit 会结束交互 Shell（命令通道中断），拦下并给出该平台的替代写法
+            if (ShellExitGuard.TerminatesShell(command))
+                return $"错误: 命令被拦截 - {ShellExitGuard.Hint(ssh.IsWindowsServer)}";
 
             // 走交互 Shell：命令回显/提示符由远端原生产生，观感与手工输入一致。
             // Shell 通道异常（如远端 shell 已退出）转友好文本，不向上抛裸异常
@@ -111,6 +122,9 @@ namespace EMS.Services.Mcp
 
             if (string.IsNullOrWhiteSpace(command))
                 return "错误: 命令不能为空";
+
+            if (ShellExitGuard.TerminatesShell(command))
+                return $"错误: 命令被拦截 - {ShellExitGuard.Hint(ssh.IsWindowsServer)}";
 
             try
             {
@@ -201,9 +215,11 @@ namespace EMS.Services.Mcp
             if (ssh == null)
                 return $"错误: 服务器 {serverId} 没有已连接的 SSH 会话。请先在 EMS 界面中连接该服务器。";
 
-            var sftp = ssh.Sftp;
-            if (sftp is not { IsConnected: true })
-                return "错误: 该会话的 SFTP 通道不可用。";
+            // SFTP 是独立 TCP 连接且无持续报文，云侧 NAT 会静默回收空闲连接（SSH.NET 不报事件），
+            // 故先按需自愈再判定，不能一上来就以"不可用"拒绝
+            if (!await ssh.EnsureSftpConnectedAsync())
+                return "错误: 该会话的 SFTP 通道不可用（已尝试重连）。请在 EMS 界面重新连接该服务器。";
+            var sftp = ssh.Sftp!;
 
             if (localPaths is null || localPaths.Length == 0)
                 return "错误: localPaths 不能为空";
@@ -328,9 +344,9 @@ namespace EMS.Services.Mcp
             if (ssh == null)
                 return $"错误: 服务器 {serverId} 没有已连接的 SSH 会话。请先在 EMS 界面中连接该服务器。";
 
-            var sftp = ssh.Sftp;
-            if (sftp is not { IsConnected: true })
-                return "错误: 该会话的 SFTP 通道不可用。";
+            if (!await ssh.EnsureSftpConnectedAsync())
+                return "错误: 该会话的 SFTP 通道不可用（已尝试重连）。请在 EMS 界面重新连接该服务器。";
+            var sftp = ssh.Sftp!;
 
             if (remotePaths is null || remotePaths.Length == 0)
                 return "错误: remotePaths 不能为空";
@@ -437,8 +453,11 @@ namespace EMS.Services.Mcp
         }
 
         [McpServerTool(Name = "set_file_permission")]
-        [Description("设置已连接 SSH 服务器上远端文件/目录的权限（chmod）。" +
+        [Description("设置已连接 SSH 服务器上远端文件/目录的权限。" +
                     "permission 为八进制字符串，如 \"755\"（rwxr-xr-x）、\"644\"（rw-r--r--）。" +
+                    "Linux 走 chmod；Windows 走 icacls 做近似映射" +
+                    "（owner→OWNER RIGHTS、group→BUILTIN\\Users、other→Everyone），" +
+                    "并保留 ACL 继承，故无法像 POSIX 那样完全隔绝继承授予的访问。" +
                     "通过非交互命令执行，不影响用户正在使用的交互终端。仅支持已连接的 SSH 服务器。")]
         public async Task<string> SetFilePermissionAsync(
             [Description("服务器 ID（list_connected_servers 返回的 ID）")] string serverId,

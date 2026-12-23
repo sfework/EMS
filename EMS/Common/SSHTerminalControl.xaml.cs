@@ -37,6 +37,8 @@ namespace EMS.Common
         private readonly ISshConnection _ssh;
         private SftpBrowserService? _browser;
         private TransferQueueService? _transferQueue;
+        // 缓存服务所基于的 SftpClient 实例标识：整体重连会换实例，据此判定缓存失效
+        private Renci.SshNet.SftpClient? _browserClient;
 
         private string _currentRemotePath = "/";
 
@@ -198,12 +200,37 @@ namespace EMS.Common
 
         private ObservableCollection<RemoteFileEntry> RemoteFiles { get; } = [];
 
-        /// <summary>SFTP 服务（延迟创建，SftpClient 未就绪时为 null）</summary>
-        private SftpBrowserService? Browser =>
-            _browser ??= _ssh.Sftp != null ? new SftpBrowserService(_ssh.Sftp) : null;
+        /// <summary>
+        /// SFTP 服务（延迟创建，SftpClient 未就绪时为 null）。
+        /// 按实例标识缓存：整体重连会新建 SftpClient，若沿用旧缓存会指向已 Dispose 的实例
+        /// （表现为界面停在"已连接但文件列表打不开"）
+        /// </summary>
+        private SftpBrowserService? Browser
+        {
+            get
+            {
+                var client = _ssh.Sftp;
+                if (client == null) return null;
+                // 只重建 browser：队列在构造期已把 Tasks 集合订阅给遮罩（见构造函数），
+                // 置空重建会丢失订阅导致进度遮罩不再更新。自愈路径是同实例重连
+                // （EnsureSftpConnectedAsync 不换实例），队列引用不会失效
+                if (_browser == null || !ReferenceEquals(_browserClient, client))
+                {
+                    _browser = new SftpBrowserService(client);
+                    _browserClient = client;
+                }
+                return _browser;
+            }
+        }
 
-        private TransferQueueService TransferQueue =>
-            _transferQueue ??= new TransferQueueService(_ssh.Sftp!, Browser!);
+        private TransferQueueService TransferQueue
+        {
+            get
+            {
+                if (_transferQueue == null) _transferQueue = new TransferQueueService(_ssh.Sftp!, Browser!);
+                return _transferQueue;
+            }
+        }
 
         #region 终端
 
@@ -421,12 +448,16 @@ namespace EMS.Common
             RefreshSpinner.Visibility = Visibility.Visible;
 
             // 目录列表走网络，后台线程执行避免卡住 UI
-            _ = Task.Run(() =>
+            _ = Task.Run(async () =>
             {
                 List<RemoteFileEntry>? entries = null;
                 string? error = null;
                 try
                 {
+                    // SFTP 通道会被云侧 NAT 静默回收（SSH.NET 不报事件），列目录前先按需重连，
+                    // 否则界面会停在"已连接但文件列表打不开"
+                    if (!await _ssh.EnsureSftpConnectedAsync())
+                        throw new InvalidOperationException("SFTP 通道不可用（已尝试重连），请重新连接该服务器");
                     entries = browser.ListDirectory(path);
                 }
                 catch (Exception ex)
@@ -434,7 +465,7 @@ namespace EMS.Common
                     error = ex.Message;
                 }
 
-                Dispatcher.BeginInvoke(() =>
+                _ = Dispatcher.BeginInvoke(() =>
                 {
                     _isLoadingFiles = false;
                     RemoteRefreshButton.IsEnabled = true;

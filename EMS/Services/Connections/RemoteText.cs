@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace EMS.Services.Connections
 {
@@ -44,5 +45,21 @@ namespace EMS.Services.Connections
                 return _gbk.GetString(bytes);
             }
         }
+
+        /// <summary>
+        /// 剥离 ANSI/VT 转义序列（SGR 着色、光标移动、OSC 等）。
+        /// PowerShell 以非交互方式报错时会带 ESC[31;1m 一类的着色码，
+        /// 直接回给 MCP/日志调用方就是不可读噪声
+        /// </summary>
+        public static string StripAnsi(string raw)
+        {
+            if (string.IsNullOrEmpty(raw) || raw.IndexOf('\x1b') < 0) return raw;
+            return AnsiPattern.Replace(raw, string.Empty);
+        }
+
+        // CSI（含 SGR/光标控制）、OSC（含 133 语义标记与窗口标题）、双字符转义三类
+        private static readonly Regex AnsiPattern = new(
+            @"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
     }
 }

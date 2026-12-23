@@ -32,6 +32,30 @@ namespace EMS.Services.Connections
             }
         }
 
+        /// <summary>
+        /// 丢弃末尾 count 行 stdout（捕获器锚点重置时回溯裁剪 conpty 重绘的历史输出）。
+        /// 已推进的增量游标一并回退到不小于新长度的位置，避免裁剪后游标越界
+        /// </summary>
+        public void RollbackStdout(int count)
+        {
+            if (count <= 0) return;
+            lock (_sync)
+            {
+                var text = _stdout.ToString();
+                var end = text.Length;
+                for (var i = 0; i < count && end > 0; i++)
+                {
+                    // 每行形如 "内容\n"：先定位末行的换行符，再回退到上一行的换行符之后
+                    var lastNl = text.LastIndexOf('\n', end - 1);
+                    if (lastNl < 0) break;
+                    var prevNl = lastNl > 0 ? text.LastIndexOf('\n', lastNl - 1) : -1;
+                    end = prevNl + 1;
+                }
+                _stdout.Length = end;
+                if (_stdoutCursor > end) _stdoutCursor = end;
+            }
+        }
+
         public void Complete(int exitStatus)
         {
             lock (_sync)

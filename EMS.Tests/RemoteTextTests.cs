@@ -32,5 +32,45 @@ namespace EMS.Tests
             Assert.Equal("", RemoteText.EncodeForTransfer(""));
             Assert.Null(RemoteText.EncodeForTransfer(null!));
         }
+
+        // ===== ANSI 转义码剥离（错误信息回给 MCP 前须净化） =====
+
+        [Fact]
+        public void 剥离SGR着色码()
+        {
+            // PowerShell 非交互报错实测形态：着色码包裹命令名
+            const string raw = "\x1b[31;1mchmod: \x1b[31;1mThe term 'chmod' is not recognized.\x1b[0m";
+            Assert.Equal("chmod: The term 'chmod' is not recognized.", RemoteText.StripAnsi(raw));
+        }
+
+        [Fact]
+        public void 剥离OSC序列含133标记()
+        {
+            // BEL 收尾与 ESC \ 收尾两种 OSC 终止形态都要覆盖。
+            // 注意 C# 的 \x 会贪婪吞 4 个十六进制位，故转义序列必须与后续文本分开拼接
+            const string raw = "before" + "\x1b]133;D;0\x07" + "after" + "\x1b]0;title\x1b\\" + "end";
+            Assert.Equal("beforeafterend", RemoteText.StripAnsi(raw));
+        }
+
+        [Fact]
+        public void 剥离光标移动序列()
+        {
+            const string raw = "line1\x1b[1;1Hline2\x1b[2K\x1b[1Gdone";
+            Assert.Equal("line1line2done", RemoteText.StripAnsi(raw));
+        }
+
+        [Fact]
+        public void 无转义序列时原样返回()
+        {
+            const string plain = "普通中文与 C:\\路径 保持原样";
+            Assert.Equal(plain, RemoteText.StripAnsi(plain));
+        }
+
+        [Fact]
+        public void 空与null安全剥离()
+        {
+            Assert.Equal("", RemoteText.StripAnsi(""));
+            Assert.Null(RemoteText.StripAnsi(null!));
+        }
     }
 }

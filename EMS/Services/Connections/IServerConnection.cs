@@ -88,10 +88,20 @@ namespace EMS.Services.Connections
         /// <summary>底层 SFTP 客户端（未连接为 null），供 SFTP 服务使用</summary>
         Renci.SshNet.SftpClient? Sftp { get; }
 
+        /// <summary>
+        /// 确保 SFTP 通道可用，断开时在**同一实例**上重连（UI 缓存了持有该客户端的服务对象，
+        /// 故不可换新实例）。SFTP 是独立 TCP 连接且无持续报文，云侧 NAT 会回收空闲连接，
+        /// 而 SSH.NET 不就此触发事件——需按需自愈，否则表现为"已连接但文件不可传输"。
+        /// </summary>
+        Task<bool> EnsureSftpConnectedAsync();
+
         /// <summary>远端是否为 Windows（由服务端标识串探测，决定 shell 命令方言）</summary>
         bool IsWindowsServer { get; }
 
-        /// <summary>通过 chmod 修改远端文件权限（八进制字符串，如 "755"）</summary>
+        /// <summary>
+        /// 修改远端文件权限（八进制字符串，如 "755"）：Linux 走 chmod，
+        /// Windows 走 icacls 做近似 ACL 映射（保留继承，不清除）
+        /// </summary>
         Task ChangePermissionAsync(string remotePath, string permission);
     }
 

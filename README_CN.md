@@ -54,17 +54,24 @@ http://localhost:<端口>/mcp
 | `send_interrupt` | 向交互终端发送 Ctrl+C |
 | `upload_file` | 上传文件/文件夹（递归，同名覆盖） |
 | `download_file` | 下载文件/文件夹（递归，同名覆盖） |
-| `set_file_permission` | chmod 设置远端权限 |
+| `set_file_permission` | 设置远端权限（Linux chmod / Windows icacls 近似映射） |
 
 要点：
 - 仅操作用户已在界面中手工连接的服务器；命令协助与文件传输均要求 SSH 连接
 - 文件工具走 SFTP 通道；Windows 服务器路径兼容 `C:\x`、`C:/x`、`/C:/x` 三种写法（自动规范化）
 - 命令输出经 OSC 133 标记精确分段；注入失败时自动退化为"回显过滤 + 静默收尾"模式（退出码不可靠但可用）
 - Windows OpenSSH 服务器注入脚本经 SFTP 落盘 + `iex` 加载，兼容 Restricted 执行策略
+- Windows 无 PS0，命令输出按"本命令回显"锚点切分，剔除 conpty 重绘的 scrollback 历史，避免串扰
+- `run_command`/`start_long_command` 拦截裸 `exit`/`quit`（会结束交互 Shell）；即使 Shell 意外退出，也会在同一 TCP 连接上自动重建会话
+- Windows 权限映射：owner→`OWNER RIGHTS`、group→`BUILTIN\Users`、other→`Everyone`，保留 ACL 继承（不清除，避免文件自锁）
+- SFTP 通道独立保活（15s）并在调用前按需自愈重连：SFTP 是独立 TCP 连接且无持续报文，云服务器中间的 NAT/安全组会回收空闲连接，而 SSH.NET 不就此触发事件（表现为"已连接但文件不可传输"）；重连复用同一实例，UI 缓存的文件服务对象保持有效
+- shell integration 注入不再因一次 SFTP 抖动或 shell 重建失败而永久放弃：按退避窗口补注入（在占住 pty 槽之后进行，避免污染正在运行命令的输出）
 
 ## Windows 服务器开启 SSH 支持
 
 EMS 的命令协助、文件传输与 RDP+SSH 组合页签均依赖目标 Windows 服务器运行 OpenSSH Server。在目标服务器上**以管理员身份**运行仓库根目录的 [OpenSSH.ps1](OpenSSH.ps1) 即可一键配置（幂等，可重复执行）：
+
+在开启 SSH 支持前，请先在目标 Windows 服务器上安装 PowerShell 7.7 或更高版本。
 
 1. 安装 OpenSSH Server（已安装则跳过）
 2. `sshd` 设为自启并启动
@@ -77,6 +84,27 @@ EMS 的命令协助、文件传输与 RDP+SSH 组合页签均依赖目标 Window
 ```
 
 完成后在 EMS 中为该服务器开启 SSH 支持（RDP 类型勾选"支持 SSH"，或直接添加 SSH 连接），即可使用终端、文件管理与 MCP 协助。
+
+### 已知问题：部分 Windows 服务器连接后 shell 秒退
+
+若连接后终端只出现一段堆栈随即进程终止（并非全部服务器，仅命中条件的那部分）：
+
+```
+PowerShell 7.6.6
+Process terminated.
+totalWidth ('-17') must be a non-negative value. (Parameter 'totalWidth')
+   at Microsoft.PowerShell.UpdatesNotification.ShowUpdateNotification(PSHostUserInterface hostUI)
+```
+
+这是远端 **PowerShell 7.6.6/7.6.7 自身的启动崩溃**（上游 bug，[PowerShell#28131](https://github.com/PowerShell/PowerShell/issues/28131)，7.6.8 起该特性已整体移除）：更新通知按本地化横幅模板的行长度算对齐空格，zh-Hans 等语言下首行短于未翻译的 URL 行，`PadRight` 收到负数即触发 `Environment.FailFast`。崩溃发生在打印横幅阶段（profile 之前），与终端宽高无关。
+
+触发需同时满足：默认 shell 为 pwsh 7.6.6/7.6.7、系统 UI 语言非 en-US、该用户的 pwsh 更新缓存目录里已有发布满 7 天的新版本标记文件。
+
+EMS 会自动识别该崩溃并完成修复（清理触发标记 + 写入 `POWERSHELL_UPDATECHECK=Off`）后重建会话，无需干预；仍出现该问题时升级远端 PowerShell 至 7.6.8+：
+
+```powershell
+winget upgrade --id Microsoft.PowerShell --source winget
+```
 
 ## 技术栈
 

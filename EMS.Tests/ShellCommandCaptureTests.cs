@@ -324,6 +324,135 @@ namespace EMS.Tests
             Assert.Equal("INTEGRATION_CHECK", Assert.Single(cap.Output));
         }
 
+        // ===== Windows 锚点模式：屏蔽 conpty 重绘的 scrollback 历史 =====
+
+        [Fact]
+        public void 锚点模式丢弃重绘历史只留真回显之后的输出()
+        {
+            // 实测形态：conpty 在提交新命令前把 scrollback 整屏重绘一遍，
+            // 历史里的输出行既非当前命令回显也无已学提示符，"挂载即收集"会全部吞下。
+            // 锚点模式在命中本命令回显时作废此前收集 → 只留真回显之后的输出
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand("echo NEW");
+            cap.Feed("PS C:\\> echo OLD\r\n");   // 历史回显
+            cap.Feed("OLD-OUTPUT\r\n");          // 历史输出（串扰元凶）
+            cap.Feed("PS C:\\> echo NEW\r\n");   // 本次回显：锚点命中 → 作废上面两行
+            cap.Feed("NEW\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal("NEW", Assert.Single(cap.Output));
+        }
+
+        [Fact]
+        public void 锚点模式重复执行同一命令时最后一次锚点胜出()
+        {
+            // 历史里含同一命令的旧回显（用户刚跑过）：逐次重置，真回显是流中最后一份，
+            // 故最终只保留真回显之后的输出
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand("echo SAME");
+            cap.Feed("PS C:\\> echo SAME\r\n");  // 历史里的同名回显
+            cap.Feed("STALE-1\r\n");
+            cap.Feed("PS C:\\> echo SAME\r\n");  // 又一份历史回显
+            cap.Feed("STALE-2\r\n");
+            cap.Feed("PS C:\\> echo SAME\r\n");  // 真回显
+            cap.Feed("FRESH\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal("FRESH", Assert.Single(cap.Output));
+        }
+
+        [Fact]
+        public void 锚点重置同步通知逐行回调方截断()
+        {
+            // 长时命令逐行流入会话，锚点命中时须回调告知丢弃行数，否则历史已进会话无法回退
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            var seen = new List<string>();
+            var rolled = 0;
+            cap.OnLine = seen.Add;
+            cap.OnReset = n => { rolled += n; for (var i = 0; i < n; i++) seen.RemoveAt(seen.Count - 1); };
+            cap.SetCommand("dir");
+            cap.Feed("PS C:\\> dir\r\n");
+            cap.Feed("stale.txt\r\n");
+            cap.Feed("PS C:\\> dir\r\n");
+            cap.Feed("fresh.txt\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal(1, rolled);
+            Assert.Equal("fresh.txt", Assert.Single(seen));
+        }
+
+        [Fact]
+        public void 折行长命令以首段回显为锚点()
+        {
+            // 长命令被 conpty 折行，首段行 = 提示符 + 命令前缀（整命令 EndsWith 不命中），
+            // 锚点须同样命中，否则历史无法剔除
+            var longCmd = "Get-ChildItem -Recurse C:\\Users\\Administrator\\source\\repos\\some\\deep\\path | Measure-Object";
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand(longCmd);
+            cap.Feed("PS C:\\> Get-Process\r\n");     // 历史回显（不同命令）
+            cap.Feed("history-noise\r\n");            // 历史输出
+            cap.Feed($"PS C:\\> {longCmd[..40]}\r\n"); // 本次回显折行首段 → 锚点
+            cap.Feed("Count : 12\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal("Count : 12", Assert.Single(cap.Output));
+        }
+
+        [Fact]
+        public void 回显始终未出现时保留输出不比关闭锚点更差()
+        {
+            // 回显被 conpty 吞掉（锚点永不命中）：退回原行为，真实输出不得丢失
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand("silent-cmd");
+            cap.Feed("real-output\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal("real-output", Assert.Single(cap.Output));
+        }
+
+        [Fact]
+        public void 执行中途重绘历史时锚点仍生效并自洽去重()
+        {
+            // 实测形态（长命令回归暴露）：conpty 重绘不一定在提交瞬间，可能在命令执行
+            // 十几秒后才整屏回放。回放按时间顺序 = 历史块 + 本命令回显 + 本命令已产生的输出，
+            // 故命中回显后重置，重放的输出正好补回，结果自洽无重复
+            var cmd = "for($i=1;$i -le 4;$i++){ \"STAGE-$i\"; Start-Sleep 2 }; DONE";
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand(cmd);
+            cap.Feed("PS C:\\> echo OLD\r\n");
+            cap.Feed("OLD-OUT\r\n");
+            cap.Feed($"PS C:\\> {cmd[..20]}\r\n");   // 提交时回显（折行首段）→ 锚点
+            cap.Feed("STAGE-1\r\nSTAGE-2\r\n");
+            // 执行中途整屏重绘：历史块 + 本命令回显 + 已产生输出
+            cap.Feed("STALE-HIST-1\r\nSTALE-HIST-2\r\n");
+            cap.Feed($"PS C:\\> {cmd[..20]}\r\n");   // 回放中的本命令回显 → 再次锚点
+            cap.Feed("STAGE-1\r\nSTAGE-2\r\n");
+            cap.Feed("STAGE-3\r\nSTAGE-4\r\nDONE\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Equal(["STAGE-1", "STAGE-2", "STAGE-3", "STAGE-4", "DONE"], cap.Output);
+        }
+
+        [Fact]
+        public void 锚点重置次数受限防止输出被反复清空()
+        {
+            // 真实输出里出现形如回显的行时，重置次数用尽后不再作废，保住已收集内容
+            var cap = new ShellCommandCapture(windows: true, anchored: true);
+            cap.SetCommand("x");
+            cap.Feed("PS C:\\> x\r\n");
+            cap.Feed("kept-1\r\n");
+            for (var i = 0; i < 70; i++) cap.Feed("PS C:\\> x\r\n");  // 远超上限地反复命中
+            cap.Feed("kept-2\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.Contains("kept-2", cap.Output);
+        }
+
+        [Fact]
+        public void 非Windows模式忽略锚点参数()
+        {
+            // Linux 有 133;C 标记按段收集，锚点不参与（否则历史回显会干扰起点判定）
+            var cap = new ShellCommandCapture(windows: false, anchored: true);
+            cap.SetCommand("echo hi");
+            cap.Feed($"{Esc}]133;C{Bel}hi\r\n");
+            cap.Feed($"{Esc}]133;D;0{Bel}");
+            Assert.True(cap.Completed);
+            Assert.Equal("hi", Assert.Single(cap.Output));
+        }
+
         // ===== 退化模式静默收尾（无 D 标记兜底） =====
 
         [Fact]

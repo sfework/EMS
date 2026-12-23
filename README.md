@@ -54,17 +54,24 @@ The port is configured in app settings (`McpPort`, 0 = disabled). Available tool
 | `send_interrupt` | Send Ctrl+C to the interactive terminal |
 | `upload_file` | Upload files/folders (recursive, overwrite on name conflict) |
 | `download_file` | Download files/folders (recursive, overwrite on name conflict) |
-| `set_file_permission` | chmod a remote file/directory |
+| `set_file_permission` | Set remote permissions (chmod on Linux / icacls approximation on Windows) |
 
 Notes:
 - Only servers the user has manually connected to in the UI are exposed; command assistance and file transfer both require an SSH connection
 - File tools use the SFTP channel; Windows server paths accept `C:\x`, `C:/x`, and `/C:/x` (normalized automatically)
 - Command output is segmented precisely via OSC 133 markers; if injection fails, it degrades to "echo filtering + idle completion" mode (usable, but exit codes are unreliable)
 - On Windows OpenSSH servers the integration script is written via SFTP and loaded with `iex`, compatible with the Restricted execution policy
+- PowerShell has no PS0, so Windows output is segmented by anchoring on the current command's own echo, discarding the scrollback history conpty repaints before each command
+- `run_command`/`start_long_command` reject bare `exit`/`quit` (they would end the interactive shell); if the shell does exit unexpectedly, the session is rebuilt automatically on the same TCP connection
+- Windows permission mapping: owner→`OWNER RIGHTS`, group→`BUILTIN\Users`, other→`Everyone`, keeping inherited ACEs (never cleared, to avoid locking the file against further ACL edits)
+- The SFTP channel runs its own 15s keep-alive and is reconnected on demand before each call: SFTP is a separate TCP connection with no sustained traffic, so cloud NAT/firewalls silently reap it and SSH.NET raises no event (symptom: "connected" but files not transferable). Reconnect reuses the same client instance so cached UI services stay valid
+- Shell integration injection no longer gives up permanently after one SFTP hiccup or shell rebuild: it retries on a backoff window, and only while holding the pty slot so it cannot corrupt a running command's output
 
 ## Enabling SSH on Windows servers
 
 Command assistance, file transfer, and the RDP+SSH combo tabs all require OpenSSH Server on the target Windows machine. Run [OpenSSH.ps1](OpenSSH.ps1) from the repository root **as Administrator** on the target server (idempotent, safe to re-run):
+
+Install PowerShell 7.7 or later on the target Windows server before enabling SSH.
 
 1. Install OpenSSH Server (skipped if already installed)
 2. Set `sshd` to automatic startup and start it

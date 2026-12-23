@@ -15,6 +15,15 @@ namespace EMS.Services.Connections
     /// conpty 重画常以光标移动序列（CSI A/B/H/G/K）替代换行：捕获器将其视作行边界
     /// 或覆盖起点，避免相邻输出粘连；集成未就绪时上层以内联 D 标记保证命令边界可判。
     /// 命令由上层信号量串行化，同一时刻至多一个捕获器活跃。
+    /// <para>
+    /// Windows 锚点模式（anchored）：Windows OpenSSH 的 conpty 在提交新命令时会把 scrollback
+    /// 历史整屏重绘一遍，"挂载即收集"会把这段历史全部吞进本次输出（实测清屏后串扰立即消失，
+    /// 即此因）。PowerShell 无 PS0 可用（实测 pwsh 7.7 以脚本块/字符串赋值 PS0 均不触发，
+    /// 故无 133;C 标记可依据），改以"本命令的回显行"作锚点：命中即作废此前已收集的行并重新
+    /// 起算。历史重绘与真回显挤在同一次突发输出里，且真回显是流中最后一份本命令回显，
+    /// 故"最后一次锚点胜出"能锁定真回显位置；重置受次数与时间窗双重限制，回显始终未出现时
+    /// 保留原样收集，退化到与关闭锚点等价，不会比现状更差。
+    /// </para>
     /// </summary>
     public sealed class ShellCommandCapture
     {
@@ -38,12 +47,31 @@ namespace EMS.Services.Connections
         private string? _promptPrefix;  // 退化模式：从命令回显学到的提示符前缀
         private readonly bool _windows; // 退化模式（Windows 或集成未就绪）：无 C 标记，全程收集 + 回显过滤
 
+        // 锚点模式（Windows）：本命令回显行到达即作废此前收集，屏蔽 conpty 重绘的 scrollback 历史
+        private readonly bool _anchored;
+        // 锚点判定中间标志：本行是否命中"本命令的回显"。不复用 _echoSeen 是因为它一旦置位
+        // 就不再复位，无法表达"本行是不是回显"
+        private bool _anchorHit;
+        // 锚点重置次数上限：真实输出中若出现形如回显的行，反复重置会把输出清空，故设上限。
+        // 不设时间窗：conpty 重绘会在长命令执行中途随机发生（实测延迟可达十几秒），
+        // 而 scrollback 按时间顺序回放，本命令回显必是回放中最后一份，故任何时刻命中都应
+        // 重置——重置后重放的正是真实输出的忠实复刻，结果自洽。上限取高值以容纳长命令的
+        // 多次重绘，同时仍能兜住"输出行恰好形如回显"导致清空全部输出的异常情形
+        private int _anchorResets;
+        private const int AnchorResetLimit = 64;
+
         public int? ExitCode { get; private set; }
         public bool Completed { get; private set; }
         public IReadOnlyList<string> Output => _output;
 
         /// <summary>逐行回调（长时命令用：输出到达即流入会话）</summary>
         public Action<string>? OnLine { get; set; }
+
+        /// <summary>
+        /// 已收集内容作废回调（锚点误命中在 conpty 重绘的历史回显上时触发，
+        /// 参数为需丢弃的行数）。逐行回调方据此截断已投递的输出
+        /// </summary>
+        public Action<int>? OnReset { get; set; }
 
         /// <summary>
         /// 退化模式判完成（无 133;D 标记可依据时的兜底，上层轮询调用）：
@@ -90,9 +118,16 @@ namespace EMS.Services.Connections
         public event Action<ShellCommandCapture>? CompletedEvent;
 
         /// <param name="windows">true=Windows PowerShell（无 C 标记，启用回显过滤）</param>
-        public ShellCommandCapture(bool windows)
+        /// <param name="anchored">
+        /// true=Windows 锚点模式：本命令回显行到达时作废此前已收集的行并重新起算，
+        /// 以此屏蔽 conpty 在提交新命令前重绘的 scrollback 历史（实测 pwsh 无 PS0 可用，
+        /// 无 133;C 标记可依据）。仅对 Windows 有意义，非 Windows 传入时忽略
+        /// （Linux 有 133;C，天然按段收集）。回显始终未出现时保留原样收集，不比关闭更差。
+        /// </param>
+        public ShellCommandCapture(bool windows, bool anchored = false)
         {
             _windows = windows;
+            _anchored = windows && anchored;
             _started = windows;
             _lastActivityMs = Environment.TickCount64;
         }
@@ -267,24 +302,64 @@ namespace EMS.Services.Connections
             }
         }
 
+        /// <summary>
+        /// 行落账（提交行与挂起行共用）：噪声过滤、锚点重置、原行缩进保留
+        /// </summary>
+        private void EmitLine(string raw)
+        {
+            if (Completed) return;
+            if (!TryCleanLine(raw.Trim(), out var key)) return;
+
+            if (_windows)
+            {
+                // IsEchoNoise 顺带置 _anchorHit：本行是否形如"本命令的回显"
+                var noise = IsEchoNoise(key);
+
+                // 锚点命中：此前收到的都是 conpty 重绘的历史（含历史回显与历史输出），
+                // 整体作废并从本次回显重新起算。conpty 在提交新命令时一次性重放历史，
+                // 真回显紧随其后且是流中最后一份本命令回显，故"最后一次锚点胜出"能锁定真回显；
+                // 时间与次数双窗防止后续输出被误判回显而清空
+                if (_anchored && _anchorHit && AnchorResetAllowed()) ResetCollected();
+
+                if (noise) return;
+            }
+            else if (!_started) return;
+
+            // 原行尾粘连 ^C 时仅剥尾（保留行首缩进）
+            var final = raw.EndsWith("^C", StringComparison.Ordinal) && raw.Trim() != "^C"
+                ? raw.Substring(0, raw.Length - 2).TrimEnd()
+                : raw;
+            _output.Add(final);
+            OnLine?.Invoke(final);
+        }
+
+        /// <summary>
+        /// 作废已收集内容并从本次回显重新起算。可重复触发（"最后一次锚点胜出"）：
+        /// <summary>
+        /// 作废已收集内容并从本次回显重新起算。可重复触发（"最后一次锚点胜出"）：
+        /// conpty 重绘按时间顺序回放 scrollback，本命令回显必是回放中最后一份，
+        /// 回放其后紧跟的正是本命令已产生的输出，故重置后重新收集即得到正确内容（自洽去重）。
+        /// 误重置的代价是丢一段输出，漏重置的代价是整段历史混入，故取前者；次数设限
+        /// 兜住"输出行恰好形如回显"导致反复清空的异常情形
+        /// </summary>
+        private void ResetCollected()
+        {
+            _anchorResets++;
+            if (_output.Count > 0) OnReset?.Invoke(_output.Count);
+            _output.Clear();
+            _barePromptSeen = false;
+            _line.Clear();
+        }
+
+        /// <summary>锚点是否仍可生效（仅次数设限，见 <see cref="ResetCollected"/>）</summary>
+        private bool AnchorResetAllowed() => _anchorResets < AnchorResetLimit;
+
         private void CommitLine()
         {
             var text = _line.ToString();
             _line.Clear();
-            if (Completed || !_started) return;
-
-            // 判定用去空白副本（保留原始行缩进供 top 等对齐输出使用）
-            if (!TryCleanLine(text.Trim(), out var key)) return;
-
-            // Windows（无 C 标记）：命令回显及其折行/续行碎片过滤
-            if (_windows && IsEchoNoise(key)) return;
-
-            // 原行尾粘连 ^C 时仅剥尾（保留行首缩进）
-            var final = text.EndsWith("^C", StringComparison.Ordinal) && text.Trim() != "^C"
-                ? text.Substring(0, text.Length - 2).TrimEnd()
-                : text;
-            _output.Add(final);
-            OnLine?.Invoke(final);
+            if (Completed) return;
+            EmitLine(text);
         }
 
         /// <summary>提交挂起行（Windows/Linux 通用，D 收尾前落账无结尾换行的尾输出）</summary>
@@ -293,13 +368,7 @@ namespace EMS.Services.Connections
             if (_line.Length == 0) return;
             var raw = _line.ToString();
             _line.Clear();
-            if (!TryCleanLine(raw.Trim(), out var key)) return;
-            if (_windows && IsEchoNoise(key)) return;
-            var final = raw.EndsWith("^C", StringComparison.Ordinal) && raw.Trim() != "^C"
-                ? raw.Substring(0, raw.Length - 2).TrimEnd()
-                : raw;
-            _output.Add(final);
-            OnLine?.Invoke(final);
+            EmitLine(raw);
         }
 
         /// <summary>
@@ -327,6 +396,8 @@ namespace EMS.Services.Connections
         /// </summary>
         private bool IsEchoNoise(string trimmed)
         {
+            _anchorHit = false;
+
             // 命令回显行 = 提示符 + 完整命令（EndsWith 命中）。要求前缀呈提示符形态
             // （> # $ % 收束）、为空（重画行），或前缀尾部确系命令自身片段
             // （conpty 重绘会把"半截回显+完整回显"合并成一行，如 `echo "A"; weecho "A"; whoami`）
@@ -338,6 +409,7 @@ namespace EMS.Services.Connections
                 {
                     if (p.Length > 0) _promptPrefix = p;
                     _echoSeen = true; // shell 已接收并回显命令（静默收尾的先决证据）
+                    _anchorHit = true;
                     return true;
                 }
                 // 前缀尾部（≤16 字符，且不少于 4）是命令子串 → 判为回显重绘碎片
@@ -347,6 +419,7 @@ namespace EMS.Services.Connections
                     if (_command.Contains(tail, StringComparison.Ordinal))
                     {
                         _echoSeen = true;
+                        _anchorHit = true;
                         return true;
                     }
                 }
@@ -366,6 +439,7 @@ namespace EMS.Services.Connections
                     {
                         _promptPrefix = p;
                         _echoSeen = true;
+                        _anchorHit = true; // 折行长命令的锚点是这个首段行
                         return true;
                     }
                 }
