@@ -69,9 +69,15 @@ Notes:
 
 ## Enabling SSH on Windows servers
 
-Command assistance, file transfer, and the RDP+SSH combo tabs all require OpenSSH Server on the target Windows machine. Run [OpenSSH.ps1](OpenSSH.ps1) from the repository root **as Administrator** on the target server (idempotent, safe to re-run):
+Command assistance, file transfer, and the RDP+SSH combo tabs all require OpenSSH Server on the target Windows machine.
 
-Install PowerShell 7.7 or later on the target Windows server before enabling SSH.
+**Step 1 — install PowerShell 7.7 or later** on the target server. Earlier 7.6.x builds can crash at startup (see below), and 5.1 lacks the shell-integration behaviour EMS relies on:
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+```
+
+**Step 2 — enable SSH.** Run [OpenSSH.ps1](OpenSSH.ps1) from the repository root **as Administrator** on the target server (idempotent, safe to re-run):
 
 1. Install OpenSSH Server (skipped if already installed)
 2. Set `sshd` to automatic startup and start it
@@ -82,6 +88,15 @@ Install PowerShell 7.7 or later on the target Windows server before enabling SSH
 # On the target Windows server (elevated PowerShell)
 .\OpenSSH.ps1
 ```
+
+**Step 3 — point the default shell at PowerShell 7.** Run [update_powershell7.ps1](update_powershell7.ps1) **as Administrator** after installing PowerShell 7.7. It is needed when `OpenSSH.ps1` ran before PowerShell 7 was installed (step 3 above then fell back to Windows PowerShell 5.1), or when `pwsh` is not on `PATH`. The script resolves `pwsh` from `PATH` first, then common install locations (`Program Files\PowerShell\7`, the Devolutions bundle), writes the result to `HKLM:\SOFTWARE\OpenSSH\DefaultShell`, and prints the path it chose (idempotent, safe to re-run):
+
+```powershell
+# On the target Windows server (elevated PowerShell)
+.\update_powershell7.ps1
+```
+
+If no PowerShell 7 installation is found it fails with instructions instead of writing a broken path. Reconnect the SSH session afterwards to pick up the new shell.
 
 Then enable SSH support for that server in EMS (check "Supports SSH" on an RDP entry, or add an SSH connection directly) to use the terminal, file manager, and MCP assistance.
 

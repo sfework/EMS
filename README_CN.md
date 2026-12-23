@@ -69,9 +69,15 @@ http://localhost:<端口>/mcp
 
 ## Windows 服务器开启 SSH 支持
 
-EMS 的命令协助、文件传输与 RDP+SSH 组合页签均依赖目标 Windows 服务器运行 OpenSSH Server。在目标服务器上**以管理员身份**运行仓库根目录的 [OpenSSH.ps1](OpenSSH.ps1) 即可一键配置（幂等，可重复执行）：
+EMS 的命令协助、文件传输与 RDP+SSH 组合页签均依赖目标 Windows 服务器运行 OpenSSH Server。
 
-在开启 SSH 支持前，请先在目标 Windows 服务器上安装 PowerShell 7.7 或更高版本。
+**第一步：安装 PowerShell 7.7 或更高版本。** 7.6.x 存在启动崩溃问题（见下文已知问题），5.1 也缺少 EMS 依赖的 Shell Integration 行为：
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+```
+
+**第二步：开启 SSH。** 在目标服务器上**以管理员身份**运行仓库根目录的 [OpenSSH.ps1](OpenSSH.ps1) 即可一键配置（幂等，可重复执行）：
 
 1. 安装 OpenSSH Server（已安装则跳过）
 2. `sshd` 设为自启并启动
@@ -82,6 +88,15 @@ EMS 的命令协助、文件传输与 RDP+SSH 组合页签均依赖目标 Window
 # 在目标 Windows 服务器上（管理员 PowerShell）
 .\OpenSSH.ps1
 ```
+
+**第三步：将默认 Shell 指向 PowerShell 7。** 安装 PowerShell 7.7 后，**以管理员身份**运行 [update_powershell7.ps1](update_powershell7.ps1)。若之前执行 `OpenSSH.ps1` 时尚未安装 PowerShell 7（此时第三步会回退成 Windows PowerShell 5.1），或 `pwsh` 不在 `PATH` 中，就需要执行本脚本。脚本按 `PATH` → 常见安装目录（`Program Files\PowerShell\7`、Devolutions 安装位置）的顺序解析 pwsh 路径，写入 `HKLM:\SOFTWARE\OpenSSH\DefaultShell` 并打印最终采用的路径（幂等，可重复执行）：
+
+```powershell
+# 在目标 Windows 服务器上（管理员 PowerShell）
+.\update_powershell7.ps1
+```
+
+未找到任何 PowerShell 7 安装时，脚本会给出安装提示并退出，不会写入无效路径。执行后重新连接 SSH 会话即可生效。
 
 完成后在 EMS 中为该服务器开启 SSH 支持（RDP 类型勾选"支持 SSH"，或直接添加 SSH 连接），即可使用终端、文件管理与 MCP 协助。
 
