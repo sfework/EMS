@@ -85,6 +85,13 @@ namespace EMS.Services.Connections
         /// <summary>结束并移除长时命令会话</summary>
         void EndLongCommand(string sessionId);
 
+        /// <summary>
+        /// 强制释放被占用的捕获槽：终止活跃捕获（长时会话随之结束）。
+        /// <paramref name="sessionId"/> 为空时释放当前占槽者，非空且不匹配则不动并返回 false。
+        /// <paramref name="sendInterrupt"/> 为 true 时连带发 Ctrl+C，让远端前台进程真正退出
+        /// </summary>
+        bool AbortLongCommand(string? sessionId, bool sendInterrupt);
+
         /// <summary>底层 SFTP 客户端（未连接为 null），供 SFTP 服务使用</summary>
         Renci.SshNet.SftpClient? Sftp { get; }
 

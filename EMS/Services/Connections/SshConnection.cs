@@ -520,6 +520,7 @@ namespace EMS.Services.Connections
             lock (_captureGate)
             {
                 if (_activeCapture != null) return false;
+                capture.AttachedAtMs = Environment.TickCount64;
                 _activeCapture = capture;
                 return true;
             }
@@ -570,10 +571,9 @@ namespace EMS.Services.Connections
         }
 
         /// <summary>
-        /// shell integration 生效探测：在输出流里找真实 ESC]133;A / ESC]133;C 序列（跨块用滚动尾窗）。
-        /// 只认 A/C（钩子专属标记），不认 D——退化模式下内联标记也发 D，若认 D 会把
-        /// "仅内联兜底"误判为"钩子已生效"，导致后续命令失去标记而等满超时。
-        /// 一旦命中永久置位，后续不再扫描
+        /// shell integration 生效探测：在输出流里找真实 ESC]133; 字节（回显里的字面量不含 ESC 字节，
+        /// 不会误判），跨块可能拆分，用滚动尾窗匹配。就绪判定标记按方言区分，见方法内注释。
+        /// 一旦命中永久置位，后续不再扫描（标记丢失由命令收尾处降级自愈）
         /// </summary>
         private void DetectIntegration(string text)
         {
@@ -592,8 +592,9 @@ namespace EMS.Services.Connections
                 tail = _integrationTail.ToString();
             }
 
-            if (tail.Contains("\x1b]133;A", StringComparison.Ordinal) ||
-                tail.Contains("\x1b]133;C", StringComparison.Ordinal))
+            // 就绪标记按方言判定（POSIX 认 C、PowerShell 认 A），必须与"命令结束所依赖的标记"
+            // 同源，否则会出现"就绪判定通过、收尾判定永远等不到标记"的死等（实测 zsh 即此症状）
+            if (ShellIntegrationScript.SeesReadyMarker(IsWindowsServer, tail))
             {
                 _integrationReady = true;
                 _integrationTcs.TrySetResult(true);
@@ -658,26 +659,19 @@ namespace EMS.Services.Connections
                 await Task.Delay(1200);
             if (_shellStream is not { CanWrite: true }) return;
 
-            // bash：PROMPT_COMMAND 发 D;码 + A（保留原有钩子），PS0 发 C（命令执行前）；
-            // PowerShell：重写全局 prompt 函数发 D;码 + A（5.1 无 PS0，C 缺失由回显过滤兜底）。
-            // 脚本幂等（重跑仅覆盖同名函数/变量），固定短文件名放用户主目录，
-            // 保证 pty 里的 source 行 ≤30 字符——窄终端（实测约 58 列）不折行。
-            // 脚本末尾输出"上移一行+清行+清屏下"：擦除 source 命令自身的回显行，
-            // 新提示符恰好打印在擦除处——连接后终端看不到任何"自动输入"痕迹
-            const string bashScript = "__ems_d(){ local __e=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$__e\"; }; PROMPT_COMMAND=\"__ems_d${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"; PS0=$'\\e]133;C\\a'; printf '\\e[1A\\e[2K\\e[J'";
-            const string psScript = "function global:prompt { $e = if ($?) { 0 } else { 1 }; [Console]::Write([char]27 + \"]133;D;$e\" + [char]7 + [char]27 + \"]133;A\" + [char]7); \"PS $($PWD.Path)> \" }; [Console]::Write([char]27 + \"[1A\" + [char]27 + \"[2K\" + [char]27 + \"[J\")";
-            // 会话内抑制 pwsh 更新通知（自愈过的连接才加，赋值无输出、不影响擦除序列与标记探测）
-            const string psUpdateCheckOff = "$env:POWERSHELL_UPDATECHECK = 'Off'; ";
-
-            // 自愈过的会话：pwsh 子进程也带上抑制变量（注册表改动只惠及后续登录会话，
-            // 当前会话的环境块在登录时已定型）。赋值语句无输出，不影响擦除序列与标记探测
+            // 脚本按方言自适应（bash 用 PS0 + PROMPT_COMMAND，zsh 用 preexec/precmd 函数数组）
+            // 且幂等；本体经 SFTP 落盘到用户主目录，pty 里只发一条 ≤30 字符的 source 命令
+            // （窄终端实测约 58 列，长了会折行）。注入后由 PosixProbeCommand 触发一次真实
+            // 命令执行来确认钩子已生效（脚本自身不发标记，否则会把当前被捕获的命令提前收尾）
             var script = IsWindowsServer
-                ? (_suppressUpdateCheck ? psUpdateCheckOff : string.Empty) + psScript
-                : bashScript;
-            var remoteName = IsWindowsServer ? "ems-integ.ps1" : ".ems-integ.sh";
-            // Windows：不能用 ". $HOME\..." 点源——ExecutionPolicy=Restricted 会拦截 .ps1 文件执行
-            // （实测报 UnauthorizedAccess）；iex 执行读入的字符串不受策略约束，且 ≤30 字符不折行
-            var sourceCmd = IsWindowsServer ? "iex(gc $HOME\\ems-integ.ps1)" : ". $HOME/.ems-integ.sh";
+                ? ShellIntegrationScript.PowerShellScript(_suppressUpdateCheck)
+                : ShellIntegrationScript.PosixScript;
+            var remoteName = IsWindowsServer
+                ? ShellIntegrationScript.PowerShellRemoteName
+                : ShellIntegrationScript.PosixRemoteName;
+            var sourceCmd = IsWindowsServer
+                ? ShellIntegrationScript.PowerShellSourceCommand
+                : ShellIntegrationScript.PosixSourceCommand;
 
             try
             {
@@ -698,6 +692,11 @@ namespace EMS.Services.Connections
                 // 上传不可用时也照发 source：脚本通常在首次连接时已落盘，重建 shell 后
                 // 只需重新加载；跳过它会让连接停在退化模式（长主机名下每条命令都等满超时）
                 SendRaw(sourceCmd + "\r");
+
+                // POSIX 就绪确认要再发一条空命令：PS0/preexec 只在"命令被读入执行"时发 C，
+                // 而 source 自身的 C 早于钩子安装（precmd 的 D/A 虽在其后，但就绪判定只认 C）。
+                // 没有这条探测，注入后 5 秒窗口内多半等不到 C，连接会白停在退化模式
+                if (!IsWindowsServer) SendRaw(ShellIntegrationScript.PosixProbeCommand + "\r");
 
                 // 确认钩子真的产出标记（source 报错/被吞则不认账），失败按退避重试
                 if (!await WaitForIntegrationAsync(TimeSpan.FromSeconds(5)))
@@ -745,12 +744,37 @@ namespace EMS.Services.Connections
             return _integrationReady;
         }
 
+        /// <summary>占槽诊断文本：报出占用者、已占用时长与命令片段，便于定位卡死的会话</summary>
+        private string DescribeOccupation()
+        {
+            ShellCommandCapture? holder;
+            long sinceMs;
+            lock (_captureGate)
+            {
+                holder = _activeCapture;
+                sinceMs = holder == null ? 0 : (Environment.TickCount64 - holder.AttachedAtMs);
+            }
+            if (holder == null) return "Shell 槽位竞争（占用者已退出，请重试）";
+
+            var cmd = holder.Command ?? "";
+            if (cmd.Length > 60) cmd = cmd.Substring(0, 60) + "…";
+            var who = holder.SessionId != null ? $"长时命令会话 {holder.SessionId}" : "另一条 MCP 命令";
+            return $"Shell 被{who}占用（已 {Math.Max(0, sinceMs) / 1000}s，命令: {cmd}）：" +
+                   "等待其结束，或用 send_interrupt 中断；长时命令可用 abort_long_command 强制释放槽位";
+        }
+
         /// <summary>
         /// 通过交互 Shell 执行命令并捕获输出（MCP 用）：命令原文直发 pty，
         /// 起止与退出码由 shell integration 注入的 OSC 133 不可见标记界定——
         /// 终端观感与手工输入完全一致（无包装、无哨兵行、无折行碎片）。
         /// 集成未就绪（注入失败或首条命令撞窗口）时退化为"回显过滤 + 静默收尾"：
-        /// 以 IsIdleCompleted 轮询判结束，不再死等到超时
+        /// 以 IsIdleCompleted 轮询判结束，不再死等到超时。
+        /// <para>
+        /// 就绪模式同样带静默兜底：钩子可能在会话中途失效（用户重设 PROMPT_COMMAND、
+        /// 起了子 shell、注入只生效一半），此时 D 标记永不到来。若就绪模式只等 D，
+        /// 该命令会等满超时并全程占槽，后续每条命令都报"Shell 被占用"——而用户终端看着完全正常。
+        /// 靠静默兜底收尾时顺带把就绪状态降级并排一次补注入，让通道自愈而非停摆。
+        /// </para>
         /// </summary>
         public async Task<SshCommandResult> RunInteractiveAsync(string command, int timeoutSeconds = 30)
         {
@@ -777,7 +801,7 @@ namespace EMS.Services.Connections
 
             if (!await WaitCaptureSlotAsync(capture, TimeSpan.FromSeconds(timeoutSeconds)))
             {
-                return new SshCommandResult(-1, "", "Shell 被运行中的命令占用：等待其结束，或用 send_interrupt 中断");
+                return new SshCommandResult(-1, "", DescribeOccupation());
             }
 
             try
@@ -793,18 +817,19 @@ namespace EMS.Services.Connections
                 var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(timeoutSeconds);
                 bool finished = false;
                 bool byIdle = false;
-                // 就绪模式：done 由 D 标记触发，一次等待到超时即可；
-                // 退化模式：命令结束不会有 D 标记，改以"回显已见 + 输出静默 + 提示符复现"轮询判收尾
+                // 就绪模式：D 标记到即收尾；但钩子可能只生效一半或中途失效，故仍轮询静默兜底。
+                // 兜底阈值取宽（4s）并要求已见 A 标记（shell 确已回到提示符），
+                // 避免把"安静运行中的长命令"（sleep/编译无输出）提前判结束。
+                // 退化模式：命令结束本就没有 D 标记，沿用"回显已见 + 输出静默 + 提示符复现"轮询
+                var idleMs = degraded ? 2000 : 4000;
                 while (!finished && DateTime.UtcNow < deadline)
                 {
-                    var remain = deadline - DateTime.UtcNow;
-                    if (!degraded)
-                    {
-                        finished = await Task.WhenAny(done.Task, Task.Delay(remain)) == done.Task;
-                        break;
-                    }
-                    if (await Task.WhenAny(done.Task, Task.Delay(200)) == done.Task) { finished = true; break; }
-                    if (capture.IsIdleCompleted() &&
+                    // 200ms 节拍：D 标记到达即返回（就绪模式不再"一次等满"，才腾出兜底的机会），
+                    // 同时保证正常命令的额外延迟不超过一个节拍
+                    var slice = (int)Math.Min(200, Math.Max(0, (deadline - DateTime.UtcNow).TotalMilliseconds));
+                    if (await Task.WhenAny(done.Task, Task.Delay(slice)) == done.Task) { finished = true; break; }
+
+                    if (capture.IsIdleCompleted(idleMs) &&
                         await Task.WhenAny(done.Task, Task.Delay(300)) != done.Task)
                     {
                         // 静默窗口成立且宽限期内 D 标记仍未到：按静默收尾（退出码不可知，记 -1）
@@ -817,12 +842,26 @@ namespace EMS.Services.Connections
 
                 if (!finished)
                 {
+                    var promptBack = capture.PromptReturned;
+                    var sawStart = capture.SawStartMarker;
                     capture.Abort();
                     try { SendRaw("\x03"); } catch { /* 尽力解锁，失败忽略 */ }
+                    // 就绪模式却等满超时，且命中"钩子失效"特征之一才降级（后续命令改走带兜底的
+                    // 退化路径）：shell 已回到提示符（A 已到）却始终缺 D（钩子只生效一半）；
+                    // 或 POSIX 下连 C 都没到（钩子被重设、命令落进了子 shell/REPL）。
+                    // PowerShell 钩子本就不发 C，只看前者；命令确实在跑（无 A 证据）时不降级
+                    if (!degraded && (promptBack || (!IsWindowsServer && !sawStart)))
+                        DemoteIntegration();
                 }
 
+                // 就绪模式却要靠静默兜底收尾 = 钩子没在发 D：降级并排补注入，
+                // 让下一条命令起用上兜底/重新注入，而不是每条都等满这轮超时
+                if (byIdle && !degraded) DemoteIntegration();
+
                 var output = string.Join("\n", capture.Output);
-                var note = finished ? (byIdle ? "（按输出静默+提示符判完成，退出码不可靠）" : "") : "命令执行超时";
+                var note = finished
+                    ? (byIdle ? "（按输出静默+提示符判完成，退出码不可靠）" : "")
+                    : "命令执行超时";
                 return new SshCommandResult(capture.ExitCode ?? -1, output, note);
             }
             finally
@@ -831,20 +870,46 @@ namespace EMS.Services.Connections
             }
         }
 
+        /// <summary>
+        /// 把 shell integration 从"已就绪"降回未就绪：D 标记不再到达说明钩子已失效
+        /// （用户重设 PROMPT_COMMAND/precmd、起了子 shell、或注入只生效一半）。
+        /// 降级后命令改走退化模式（有静默兜底，不会占死槽位），并按退避窗口补注入。
+        /// 彻底放弃过一次（_integrationGaveUp）时重置计数，给新一轮注入机会
+        /// </summary>
+        private void DemoteIntegration()
+        {
+            lock (_outputLock)
+            {
+                if (!_integrationReady) return;
+                _integrationReady = false;
+            }
+            if (_integrationGaveUp)
+            {
+                _integrationGaveUp = false;
+                Interlocked.Exchange(ref _integrationAttempts, 0);
+            }
+            // RetryIntegrationDue 要求"曾失败过"（attempts>0）才补注入，而降级这一刻
+            // 从未失败记录：补一次计数，否则通道会永久停在退化模式
+            if (Volatile.Read(ref _integrationAttempts) == 0) Interlocked.Increment(ref _integrationAttempts);
+            _integrationRetryAfterUtc = DateTime.UtcNow;
+        }
+
         public LongCommandSession StartLongCommand(string command)
         {
             if (_shellStream is not { CanWrite: true })
                 throw new InvalidOperationException("交互 Shell 未就绪");
 
             // 集成未就绪时无法靠 C 标记界定起点，退化为全程收集（含回显，Windows 同款过滤）
-            var capture = new ShellCommandCapture(IsWindowsServer || !_integrationReady, anchored: true);
+            var ready = _integrationReady;
+            var capture = new ShellCommandCapture(IsWindowsServer || !ready, anchored: true);
             capture.SetCommand(command);
             if (!TryAttachCapture(capture))
             {
-                throw new InvalidOperationException("Shell 被运行中的命令占用：请等待结束或用 send_interrupt 中断");
+                throw new InvalidOperationException(DescribeOccupation());
             }
 
             var session = new LongCommandSession($"{Name}-{Interlocked.Increment(ref _longSessionCounter)}");
+            capture.SessionId = session.Id;
             _longSessions[session.Id] = session;
 
             // 输出逐行流入会话（无超时，直到 133;D 命中或中断）；
@@ -857,29 +922,32 @@ namespace EMS.Services.Connections
                 DetachCapture(c);
             };
 
-            // 退化模式（集成未就绪）下命令结束不会有 D 标记，捕获器将永久占槽：
-            // 挂静默看门狗，以"回显已见 + 输出静默 + 提示符复现"判收尾并释放槽位
-            if (!_integrationReady)
-            {
-                _ = WatchIdleCompletionAsync(capture);
-            }
+            // 静默看门狗：命令结束却没有 D 标记到达时（退化模式本就没有；就绪模式可能钩子
+            // 只生效一半或中途失效），捕获器会永久占槽，此后每条 MCP 命令都报"Shell 被占用"。
+            // 就绪模式下 IsIdleCompleted 只认 A 标记（提示符钩子发出，等价于"shell 已回到提示符"），
+            // 故安静运行中的长命令（sleep/编译无输出）不会被误杀；退化模式沿用双证据判定
+            _ = WatchIdleCompletionAsync(capture, ready);
 
             SendRaw(command.TrimEnd('\r', '\n') + "\r");
             return session;
         }
 
         /// <summary>
-        /// 退化模式长时命令的静默看门狗：捕获器判静默收尾后终止捕获（触发 CompletedEvent
-        /// 完成会话并释放槽位）；捕获器因 D 标记/中断先结束则自然退出
+        /// 长时命令的静默看门狗：捕获器判静默收尾后终止捕获（触发 CompletedEvent
+        /// 完成会话并释放槽位）；捕获器因 D 标记/中断先结束则自然退出。
+        /// 就绪模式靠 A 标记这一硬证据，阈值可短；退化模式靠启发式判提示符，阈值放宽防误杀
         /// </summary>
-        private static async Task WatchIdleCompletionAsync(ShellCommandCapture capture)
+        private async Task WatchIdleCompletionAsync(ShellCommandCapture capture, bool readyMode)
         {
+            var idleMs = readyMode ? 3000 : 5000;
             while (!capture.Completed)
             {
                 await Task.Delay(1000);
                 if (capture.Completed) return;
-                if (capture.IsIdleCompleted(idleMs: 3000))
+                if (capture.IsIdleCompleted(idleMs))
                 {
+                    // 就绪模式却要静默收尾：说明 D 标记不再到达，降级让后续命令走兜底路径
+                    if (readyMode) DemoteIntegration();
                     capture.Abort();
                     return;
                 }
@@ -892,6 +960,35 @@ namespace EMS.Services.Connections
         public void EndLongCommand(string sessionId)
         {
             _longSessions.TryRemove(sessionId, out _);
+        }
+
+        /// <summary>
+        /// 强制释放被长时命令占住的捕获槽：终止活跃捕获（会话随之结束、槽位释放），
+        /// 可选连带向 pty 发 Ctrl+C 让远端前台进程真正退出。
+        /// <paramref name="sessionId"/> 为空时释放当前占槽者；不匹配时不动并返回 false
+        /// </summary>
+        public bool AbortLongCommand(string? sessionId, bool sendInterrupt)
+        {
+            ShellCommandCapture? holder;
+            lock (_captureGate)
+            {
+                holder = _activeCapture;
+            }
+            if (holder == null)
+            {
+                // 槽已空：指定会话时仍据 ID 回收记录，避免调用方拿不到反馈
+                if (!string.IsNullOrEmpty(sessionId)) EndLongCommand(sessionId);
+                return false;
+            }
+            if (!string.IsNullOrEmpty(sessionId) && holder.SessionId != sessionId) return false;
+
+            holder.Abort();
+            if (!string.IsNullOrEmpty(sessionId)) EndLongCommand(sessionId);
+            if (sendInterrupt)
+            {
+                try { SendRaw("\x03"); } catch { /* 尽力解锁，失败忽略 */ }
+            }
+            return true;
         }
 
         /// <summary>

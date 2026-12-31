@@ -44,6 +44,7 @@ namespace EMS.Services.Connections
 
         private bool _crPending;
         private bool _started;          // C 标记分段模式：命中 133;C 后开始收集；退化模式挂载即收集
+        private bool _startMarkerSeen;  // 本命令确已命中 133;C（与"是否正在收集"区分：退化模式挂载即收集）
         private string? _promptPrefix;  // 退化模式：从命令回显学到的提示符前缀
         private readonly bool _windows; // 退化模式（Windows 或集成未就绪）：无 C 标记，全程收集 + 回显过滤
 
@@ -74,17 +75,49 @@ namespace EMS.Services.Connections
         public Action<int>? OnReset { get; set; }
 
         /// <summary>
-        /// 退化模式判完成（无 133;D 标记可依据时的兜底，上层轮询调用）：
-        /// 命令回显已被过滤（shell 已接收命令）+ 静默超过阈值 + 回显后再次出现提示符
-        /// （已提交的裸提示符行，或仍挂起未换行的提示符）。三者齐备才认结束，
-        /// 安静运行中的长命令（无提示符复现）不会误判
+        /// 判完成（D 标记缺席时的兜底，上层轮询调用）：命令已被 shell 接收
+        /// （回显已过滤，或已见 C 标记）+ 静默超过阈值 + 命令之后再次出现提示符。
+        /// 三者齐备才认结束，安静运行中的长命令（无提示符复现）不会误判。
+        /// 证据强度按模式区分：标记分段模式没有回显过滤（_echoSeen 恒为 false），
+        /// 以"已见 C"为命令已接收的依据，且只认 A 标记这一硬证据——"挂起行形似提示符"
+        /// 缺了前缀学习并不可靠，窄终端折行的普通输出可能被当成提示符；
+        /// 退化/Windows 模式沿用"回显 + 裸提示符行/挂起提示符"双证据
         /// </summary>
         public bool IsIdleCompleted(int idleMs = 2000)
         {
-            if (!_echoSeen) return false;
-            if (IdleElapsedMs() < idleMs) return false;
-            return _barePromptSeen || PendingIsPromptLike();
+            if (_windows)
+            {
+                if (!_echoSeen) return false;
+                if (IdleElapsedMs() < idleMs) return false;
+                return _barePromptSeen || PendingIsPromptLike();
+            }
+            if (!_startMarkerSeen) return false;
+            return IdleElapsedMs() >= idleMs && _barePromptSeen;
         }
+
+        /// <summary>
+        /// 命令之后是否已出现"shell 回到提示符"的证据（A 标记 / 裸提示符复现）。
+        /// 上层据此在标记丢失时兜底收尾，避免捕获器永久占用 pty 槽
+        /// </summary>
+        public bool PromptReturned => _barePromptSeen;
+
+        /// <summary>
+        /// 本命令是否已见 133;C（起始标记）。上层据此判断"钩子只生效一半"
+        /// （如 zsh 不执行 PROMPT_COMMAND 却因其他来源出现 A 标记）并回退到退化模式。
+        /// 不复用 <c>_started</c>：退化/Windows 模式挂载即置位，它表达的是"正在收集"
+        /// </summary>
+        public bool SawStartMarker => _startMarkerSeen;
+
+        /// <summary>占槽起始时刻（Environment.TickCount64），供上层诊断"被谁占了多久"</summary>
+        public long AttachedAtMs { get; set; }
+
+        /// <summary>
+        /// 关联的长时命令会话 ID（短命令为 null）。诊断时据此报出可释放的目标
+        /// </summary>
+        public string? SessionId { get; set; }
+
+        /// <summary>本捕获器登记的命令原文（占槽诊断用）</summary>
+        public string? Command => _command;
 
         /// <summary>
         /// 提示符行判定：短行、非 ">>" 续行、以 &gt; # $ % 收束，且不是命令回显本身。
@@ -275,6 +308,7 @@ namespace EMS.Services.Connections
                     // 清空挂起行：C 之前残留的是提示符片段，不能混入首行输出
                     _line.Clear();
                     _started = true;
+                    _startMarkerSeen = true;
                     return;
                 }
                 if (payload.StartsWith("D", StringComparison.Ordinal))
@@ -296,9 +330,12 @@ namespace EMS.Services.Connections
                     CommitPendingLine();
                     Finish();
                 }
-                // 133;A：提示符边界。正常路径由 D 收尾无需处理；
-                // 退化模式（钩子未生效、无 D 标记）下作为"shell 已回到提示符"的证据
-                if (payload == "A" && _echoSeen) _barePromptSeen = true;
+                // 133;A：提示符边界。正常路径由 D 收尾无需处理；D 缺席时（钩子只生效一半、
+                // 或标记被折行拆断）它是"shell 已回到提示符"的唯一硬证据，供上层静默兜底收尾。
+                // 须是本命令之后的提示符才算数：退化/Windows 模式以"本命令回显已见"为界，
+                // 标记分段模式以"本命令 C 已见"为界（Windows 捕获器挂载即 _started，
+                // 若只认 _started 会把上一条命令的收尾 A 误当成本命令的提示符证据）
+                if (payload == "A" && (_echoSeen || (!_windows && _started))) _barePromptSeen = true;
             }
         }
 

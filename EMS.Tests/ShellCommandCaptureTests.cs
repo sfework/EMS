@@ -500,5 +500,69 @@ namespace EMS.Tests
             cap.Feed(">>\r\n");
             Assert.False(cap.IsIdleCompleted(0));
         }
+
+        // ===== 标记分段模式（Linux，集成已就绪）的 D 缺席兜底 =====
+        // 钩子只生效一半（如 zsh 不执行 PROMPT_COMMAND）时，C 到得、D 到不了：
+        // 若无兜底，捕获器会永久占用 pty 槽，表现为"终端正常、MCP 全报 Shell 被占用"
+
+        [Fact]
+        public void 标记分段模式见A标记后静默可判完成()
+        {
+            var cap = new ShellCommandCapture(windows: false);
+            cap.SetCommand("ls");
+            cap.Feed($"{Esc}]133;C{Bel}file.txt\r\n");
+            // 只回到提示符（A），没有 D：静默即判完成
+            cap.Feed($"{Esc}]133;A{Bel}[root@host ~]# ");
+            Assert.True(cap.PromptReturned);
+            Assert.True(cap.IsIdleCompleted(0));
+            Assert.False(cap.Completed); // 判完成由上层收尾，捕获器自身不结束
+        }
+
+        [Fact]
+        public void 标记分段模式无A标记时静默不判完成()
+        {
+            // 命令仍在安静运行（已见 C、无提示符复现）：不得误判结束
+            var cap = new ShellCommandCapture(windows: false);
+            cap.SetCommand("sleep 60");
+            cap.Feed($"{Esc}]133;C{Bel}");
+            Assert.False(cap.PromptReturned);
+            Assert.False(cap.IsIdleCompleted(0));
+        }
+
+        [Fact]
+        public void 本命令之前的A标记不算提示符证据()
+        {
+            // 上一条命令的收尾 A 先于本命令 C 到达：不能作为本命令已回提示符的依据
+            var cap = new ShellCommandCapture(windows: false);
+            cap.SetCommand("ls");
+            cap.Feed($"{Esc}]133;A{Bel}[root@host ~]# ");
+            Assert.False(cap.PromptReturned);
+            Assert.False(cap.IsIdleCompleted(0));
+        }
+
+        [Fact]
+        public void 标记分段模式形似提示符的输出行不算证据()
+        {
+            // 无回显过滤也就没学到提示符前缀：以 > 收束的普通输出行不得当成提示符复现
+            var cap = new ShellCommandCapture(windows: false);
+            cap.SetCommand("cat a.txt");
+            cap.Feed($"{Esc}]133;C{Bel}some->\r\n");
+            Assert.False(cap.PromptReturned);
+            Assert.False(cap.IsIdleCompleted(0));
+        }
+
+        [Fact]
+        public void 未见C时SawStartMarker为false()
+        {
+            // 上层据此识别"钩子只生效一半"并降级；退化/Windows 模式挂载即收集，不算见过 C
+            var linux = new ShellCommandCapture(windows: false);
+            linux.Feed($"{Esc}]133;A{Bel}");
+            Assert.False(linux.SawStartMarker);
+
+            var win = new ShellCommandCapture(windows: true);
+            Assert.False(win.SawStartMarker);
+            win.Feed($"{Esc}]133;C{Bel}");
+            Assert.True(win.SawStartMarker);
+        }
     }
 }

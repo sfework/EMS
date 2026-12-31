@@ -52,6 +52,7 @@ http://localhost:<端口>/mcp
 | `start_long_command` | 启动长时命令（编译、tail -f 等），返回会话 ID |
 | `read_command_output` | 按会话 ID 增量/全量读取长时命令输出 |
 | `send_interrupt` | 向交互终端发送 Ctrl+C |
+| `abort_long_command` | 强制结束占用 Shell 的长时命令并释放槽位 |
 | `upload_file` | 上传文件/文件夹（递归，同名覆盖） |
 | `download_file` | 下载文件/文件夹（递归，同名覆盖） |
 | `set_file_permission` | 设置远端权限（Linux chmod / Windows icacls 近似映射） |
@@ -60,6 +61,9 @@ http://localhost:<端口>/mcp
 - 仅操作用户已在界面中手工连接的服务器；命令协助与文件传输均要求 SSH 连接
 - 文件工具走 SFTP 通道；Windows 服务器路径兼容 `C:\x`、`C:/x`、`/C:/x` 三种写法（自动规范化）
 - 命令输出经 OSC 133 标记精确分段；注入失败时自动退化为"回显过滤 + 静默收尾"模式（退出码不可靠但可用）
+- 注入脚本按方言自适应（bash 用 `PS0`+`PROMPT_COMMAND`，zsh 用 `preexec`/`precmd` 函数数组，PowerShell 重写 `prompt`）且幂等，钩子不会因重复注入累积；就绪判定与收尾标记同源，避免"终端正常却报 Shell 被占用"
+- 标记在会话中途失效（用户重设钩子、进入子 Shell）时自动降级回带兜底的退化模式并安排补注入，命令不会因等不到结束标记而占死槽位
+- 报"Shell 被…占用"时错误信息含占用者（会话 ID、已占用秒数、命令片段），可用 `abort_long_command` 立即释放
 - Windows OpenSSH 服务器注入脚本经 SFTP 落盘 + `iex` 加载，兼容 Restricted 执行策略
 - Windows 无 PS0，命令输出按"本命令回显"锚点切分，剔除 conpty 重绘的 scrollback 历史，避免串扰
 - `run_command`/`start_long_command` 拦截裸 `exit`/`quit`（会结束交互 Shell）；即使 Shell 意外退出，也会在同一 TCP 连接上自动重建会话

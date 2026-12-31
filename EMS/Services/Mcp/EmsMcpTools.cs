@@ -201,6 +201,39 @@ namespace EMS.Services.Mcp
             }
         }
 
+        [McpServerTool(Name = "abort_long_command")]
+        [Description("强制结束占用交互 Shell 的长时命令并释放命令槽位（run_command/start_long_command " +
+                    "报「Shell 被…占用」时用它能立即恢复，无需等待或重连）。" +
+                    "sessionId 留空则释放当前占槽者；默认同时向终端发 Ctrl+C 让远端进程真正退出，" +
+                    "只想释放 EMS 侧槽位而不动远端进程时设 sendInterrupt=false。" +
+                    "仅支持已连接的 SSH 服务器。")]
+        public string AbortLongCommand(
+            [Description("服务器 ID（list_connected_servers 返回的 ID）")] string serverId,
+            [Description("start_long_command 返回的会话 ID；留空表示释放当前占用槽位的命令")] string? sessionId = null,
+            [Description("是否同时发送 Ctrl+C 终止远端进程，默认 true")] bool sendInterrupt = true)
+        {
+            var ssh = _connections.FindConnectedSsh(serverId);
+            if (ssh == null)
+                return $"错误: 服务器 {serverId} 没有已连接的 SSH 会话。请先在 EMS 界面中连接该服务器。";
+
+            try
+            {
+                var aborted = ssh.AbortLongCommand(sessionId, sendInterrupt);
+                if (!aborted)
+                {
+                    return string.IsNullOrEmpty(sessionId)
+                        ? "当前没有命令占用 Shell 槽位，无需释放。"
+                        : $"未释放：会话 {sessionId} 不是当前占用槽位的命令（可能是已结束或 ID 有误）。" +
+                          "如需中断正在运行的命令，用 send_interrupt。";
+                }
+                return $"已终止占用交互 Shell 的命令{(sendInterrupt ? "并发送 Ctrl+C" : "")}，槽位已释放，可继续执行命令。";
+            }
+            catch (Exception ex)
+            {
+                return $"错误: 释放失败 - {ex.Message}";
+            }
+        }
+
         [McpServerTool(Name = "upload_file")]
         [Description("上传文件/文件夹到已连接的 SSH 服务器（走 SFTP 通道）。" +
                     "localPaths 是本机路径数组，每项可为文件或文件夹；remoteDir 是远端目标目录。" +

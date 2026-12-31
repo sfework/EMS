@@ -52,6 +52,7 @@ The port is configured in app settings (`McpPort`, 0 = disabled). Available tool
 | `start_long_command` | Start a long-running command (build, tail -f, ...); returns a session ID |
 | `read_command_output` | Read long-command output incrementally or in full by session ID |
 | `send_interrupt` | Send Ctrl+C to the interactive terminal |
+| `abort_long_command` | Force-end the long command holding the shell and release the slot |
 | `upload_file` | Upload files/folders (recursive, overwrite on name conflict) |
 | `download_file` | Download files/folders (recursive, overwrite on name conflict) |
 | `set_file_permission` | Set remote permissions (chmod on Linux / icacls approximation on Windows) |
@@ -60,6 +61,9 @@ Notes:
 - Only servers the user has manually connected to in the UI are exposed; command assistance and file transfer both require an SSH connection
 - File tools use the SFTP channel; Windows server paths accept `C:\x`, `C:/x`, and `/C:/x` (normalized automatically)
 - Command output is segmented precisely via OSC 133 markers; if injection fails, it degrades to "echo filtering + idle completion" mode (usable, but exit codes are unreliable)
+- The injection script adapts to the shell dialect (bash uses `PS0` + `PROMPT_COMMAND`, zsh uses the `preexec`/`precmd` function arrays, PowerShell overrides `prompt`) and is idempotent, so hooks never accumulate across re-injections; the readiness probe keys on the same marker family that completion relies on, which prevents the "terminal looks fine but every MCP call reports the shell is busy" deadlock
+- If the markers stop arriving mid-session (user reset their hooks, dropped into a sub-shell), the connection demotes itself back to the mode with an idle fallback and schedules re-injection, so a command can never pin the pty slot by waiting for an end marker that will not come
+- "Shell is busy" errors name the holder (session ID, seconds held, command excerpt); release it immediately with `abort_long_command`
 - On Windows OpenSSH servers the integration script is written via SFTP and loaded with `iex`, compatible with the Restricted execution policy
 - PowerShell has no PS0, so Windows output is segmented by anchoring on the current command's own echo, discarding the scrollback history conpty repaints before each command
 - `run_command`/`start_long_command` reject bare `exit`/`quit` (they would end the interactive shell); if the shell does exit unexpectedly, the session is rebuilt automatically on the same TCP connection
